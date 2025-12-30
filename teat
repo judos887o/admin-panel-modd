@@ -1,0 +1,895 @@
+script_key="HMdyxMRitgpsVclulzcuEwrETPUGciSA";
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local LP = Players.LocalPlayer
+
+local EXCLUDED_PLAYERS = {"Matthi9H"}
+
+local G = (getgenv and getgenv()) or _G
+G.AdminPanel_CycleEnabled = G.AdminPanel_CycleEnabled or false
+G.AdminPanel_CycleIndex = G.AdminPanel_CycleIndex or 1
+
+local COLORS = {
+	bg = Color3.fromRGB(15,15,18),
+	surface = Color3.fromRGB(22,22,26),
+	surface2 = Color3.fromRGB(28,28,34),
+	stroke = Color3.fromRGB(60,60,75),
+	text = Color3.fromRGB(240,240,245),
+	textDim = Color3.fromRGB(170,170,180),
+	btn = Color3.fromRGB(40,40,50),
+	btnHover = Color3.fromRGB(55,55,65),
+	btnDisabled = Color3.fromRGB(30,30,35),
+	select = Color3.fromRGB(35,35,50),
+	accent = Color3.fromRGB(0,160,255),
+	gold = Color3.fromRGB(255,200,0),
+}
+
+local UI_ROW_H = 52
+local UI_AVATAR_SZ = 40
+local UI_PAD = 8
+
+----------------------------------------------------------------------
+-- 1) AdminCommands + echte Cooldowns
+----------------------------------------------------------------------
+
+local function safeRequire(m)
+	local s, r = pcall(require, m)
+	return s and r or nil
+end
+
+local function findAdminCommands()
+	-- Direkt unter ReplicatedStorage
+	local t = ReplicatedStorage:FindFirstChild("AdminCommands", true)
+	if t and t:IsA("ModuleScript") then
+		local r = safeRequire(t)
+		if type(r) == "table" then return r end
+	end
+
+	-- Unter Datas
+	local datas = ReplicatedStorage:FindFirstChild("Datas")
+	if datas then
+		t = datas:FindFirstChild("AdminCommands")
+		if t and t:IsA("ModuleScript") then
+			local r = safeRequire(t)
+			if type(r) == "table" then return r end
+		end
+	end
+
+	-- Fallback: tiefe Suche
+	for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
+		if v:IsA("ModuleScript") and v.Name == "AdminCommands" then
+			local r = safeRequire(v)
+			if type(r) == "table" then return r end
+		end
+	end
+
+	return {}
+end
+
+local AdminCommands = findAdminCommands() or {}
+
+local function getRealCooldown(cmdKey)
+	local data = AdminCommands[cmdKey]
+	if type(data) == "table" then
+		if data.cooldown ~= nil then
+			local n = tonumber(data.cooldown)
+			if n then return n end
+		end
+		if data.Cooldown ~= nil then
+			local n = tonumber(data.Cooldown)
+			if n then return n end
+		end
+	end
+	return 1.5 -- Fallback
+end
+
+----------------------------------------------------------------------
+-- 2) Brainrot-Logik auf Basis des ESP-Scripts
+----------------------------------------------------------------------
+
+local playerBrainrotValues = {}
+local bestBrainrotPlayer = nil
+
+-- direkt aus deinem ESP übernommen (nur leicht formatiert)
+local function parseNumberWithSuffix(text)
+	if not text or text=="" then return nil end
+	local s = tostring(text):lower()
+	s = s:gsub("[%s\194\160]+","")
+	s = s:gsub("[€$£¥₽₩]", "")
+	s = s:gsub("/sec",""):gsub("/s",""):gsub("persecond","")
+	s = s:gsub("prosekunde",""):gsub("persekunde","")
+	s = s:gsub(",", ".")
+	s = s:gsub("%.+$", "")
+	local suffix = (s:match("%a+$") or ""):lower()
+	local numStr = s:gsub("%a+$",""):gsub("[^%d%.%-]", "")
+	local dotCount = select(2, numStr:gsub("%.", ""))
+	if dotCount > 1 then
+		local lastDot = numStr:match(".*()%.")
+		if lastDot then
+			local left = numStr:sub(1,lastDot-1):gsub("%.","")
+			local right = numStr:sub(lastDot+1)
+			numStr = left.."."..right
+		end
+	end
+	local base = tonumber(numStr)
+	if not base then return nil end
+	local map = {
+		k=1e3, tsd=1e3, thousand=1e3, tausend=1e3,
+		m=1e6, mio=1e6, million=1e6, millionen=1e6,
+		b=1e9, bn=1e9, mrd=1e9, milliarde=1e9, milliarden=1e9,
+		t=1e12, tn=1e12, bio=1e12, billion=1e12, billionen=1e12,
+		qa=1e15, qd=1e15, brd=1e15, billiarde=1e15, billiarden=1e15,
+		qn=1e18, qi=1e18, tr=1e18, tri=1e18, trillion=1e18, trillionen=1e18,
+		sx=1e21, sp=1e24, oc=1e27, no=1e30, de=1e33,
+	}
+	return base * (map[suffix] or 1)
+end
+
+local function shortFormat(n)
+	if not n then return "?" end
+	local sign = n < 0 and "-" or ""
+	n = math.abs(n)
+	local units = {"","K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","De"}
+	local i = 1
+	while n >= 1000 and i < #units do
+		n = n / 1000
+		i += 1
+	end
+	if i == 1 then
+		return sign .. tostring(math.floor(n+0.5))
+	else
+		return string.format("%s%.2f %s", sign, n, units[i])
+	end
+end
+
+-- Root wie im ESP
+local ROOT_CANDIDATES = {"Plots"}
+local ROOT = workspace
+for _, name in ipairs(ROOT_CANDIDATES) do
+	local c = workspace:FindFirstChild(name)
+	if c then ROOT = c break end
+end
+
+local LABEL_NAME = "generation"
+
+local function getModelFromLabel(label)
+	return label:FindFirstAncestorOfClass("Model")
+end
+
+local function getAnyBasePart(model)
+	if not model then return nil end
+	if model.PrimaryPart then return model.PrimaryPart end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") then return d end
+	end
+	return nil
+end
+
+-- Owner-Erkennung für Models
+local OWNER_VALUE_NAMES = {
+	"Owner","owner","PlayerOwner","playerOwner","TycoonOwner","tycoonOwner","PlotOwner","plotOwner","Player","player"
+}
+local OWNER_ATTR_NAMES = {"Owner","owner","Player","player","OwnerId","ownerId","PlayerId","playerId"}
+
+local function tryResolvePlayerFromValue(val)
+	if typeof(val)=="Instance" and val:IsA("Player") then return val end
+	if typeof(val)=="number" then
+		local ok, pl = pcall(Players.GetPlayerByUserId, Players, val)
+		if ok then return pl end
+	end
+	if typeof(val)=="string" then
+		local clean = val:gsub("'s Tycoon",""):gsub("'s Base","")
+		local pl = Players:FindFirstChild(clean)
+		if pl then return pl end
+	end
+	return nil
+end
+
+local function searchOwnerInContainer(obj)
+	if not obj then return nil end
+	-- Values
+	for _, v in ipairs(obj:GetChildren()) do
+		if v:IsA("ObjectValue") or v:IsA("StringValue") or v:IsA("IntValue") then
+			for _, n in ipairs(OWNER_VALUE_NAMES) do
+				if v.Name:lower() == n:lower() then
+					local pl = tryResolvePlayerFromValue(v.Value)
+					if pl then return pl end
+				end
+			end
+		end
+	end
+	-- Attributes
+	for _, n in ipairs(OWNER_ATTR_NAMES) do
+		local attr = obj:GetAttribute(n)
+		if attr ~= nil then
+			local pl = tryResolvePlayerFromValue(attr)
+			if pl then return pl end
+		end
+	end
+	return nil
+end
+
+local function getOwnerOfModel(model)
+	if not model then return nil end
+	
+	local owner = searchOwnerInContainer(model)
+	if owner then return owner end
+	
+	local parent = model.Parent
+	for _ = 1,3 do
+		if not parent then break end
+		owner = searchOwnerInContainer(parent)
+		if owner then return owner end
+		parent = parent.Parent
+	end
+	
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if model.Name:find(pl.Name,1,true) or model.Name:find(pl.DisplayName,1,true) then
+			return pl
+		end
+	end
+	return nil
+end
+
+local function findClosestPlayerToModel(model)
+	local part = getAnyBasePart(model)
+	if not part then return nil end
+	local pos = part.Position
+	local bestPl, bestDist = nil, math.huge
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
+			local d = (pl.Character.HumanoidRootPart.Position - pos).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestPl = pl
+			end
+		end
+	end
+	-- nur fallback, wenn halbwegs nah
+	if bestPl and bestDist < 150 then
+		return bestPl
+	end
+	return nil
+end
+
+local function recomputeBrainrot()
+	pcall(function()
+		local perModelVal = {}
+		-- wie ESP: alle "generation"-Labels unter ROOT
+		for _, inst in ipairs(ROOT:GetDescendants()) do
+			if inst:IsA("TextLabel") and inst.Name:lower() == LABEL_NAME:lower() then
+				local val = parseNumberWithSuffix(inst.Text)
+				if val then
+					local model = getModelFromLabel(inst)
+					if model then
+						local old = perModelVal[model]
+						if not old or val > old then
+							perModelVal[model] = val
+						end
+					end
+				end
+			end
+		end
+		
+		local perPlayerVal = {}
+		for model, val in pairs(perModelVal) do
+			local owner = getOwnerOfModel(model)
+			if not owner then
+				owner = findClosestPlayerToModel(model)
+			end
+			if owner and owner.Parent == Players then
+				local old = perPlayerVal[owner]
+				if not old or val > old then
+					perPlayerVal[owner] = val
+				end
+			end
+		end
+		
+		playerBrainrotValues = perPlayerVal
+		bestBrainrotPlayer = nil
+		local bestVal = -math.huge
+		for pl, val in pairs(perPlayerVal) do
+			if val > bestVal then
+				bestVal = val
+				bestBrainrotPlayer = pl
+			end
+		end
+	end)
+end
+
+----------------------------------------------------------------------
+-- 3) Hilfsfunktionen & GUI-Bau
+----------------------------------------------------------------------
+
+local function isExcludedPlayer(player)
+	if not player then return true end
+	for _, excluded in ipairs(EXCLUDED_PLAYERS) do
+		if player.Name == excluded or player.DisplayName == excluded then return true end
+	end
+	return false
+end
+
+local function findGameExecuteRemote()
+	for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
+		if v:IsA("RemoteEvent") and v.Name == "ExecuteCommand" then return v end
+	end
+	local s, Net = pcall(function() return require(ReplicatedStorage.Packages.Net) end)
+	if s and Net and Net.RemoteEvent then
+		local s2, evt = pcall(function() return Net:RemoteEvent("AdminPanelService/ExecuteCommand") end)
+		if s2 then return evt end
+	end
+	return nil
+end
+local ExecuteRemote = findGameExecuteRemote()
+
+local function roundStroke(inst, r)
+	local u = Instance.new("UICorner"); u.CornerRadius = UDim.new(0, r or 8); u.Parent = inst
+	local s = Instance.new("UIStroke"); s.Color = COLORS.stroke; s.Thickness = 1; s.Parent = inst
+end
+
+local SG = Instance.new("ScreenGui")
+SG.Name = "ModernAdminPanel_HasBestBrainrot"
+SG.ResetOnSpawn = false; SG.IgnoreGuiInset = true
+SG.Parent = LP:WaitForChild("PlayerGui")
+
+local function applyBtn(b)
+	b.AutoButtonColor = false; b.BackgroundColor3 = COLORS.btn; b.TextColor3 = COLORS.text
+	b.MouseEnter:Connect(function() if not b:GetAttribute("Disabled") then b.BackgroundColor3 = COLORS.btnHover end end)
+	b.MouseLeave:Connect(function() b.BackgroundColor3 = b:GetAttribute("Disabled") and COLORS.btnDisabled or COLORS.btn end)
+end
+
+local function dragifyTop(top, root)
+	local dragging, startMouse, startPos = false, Vector2.zero, root.Position
+	local function mouseNoInset()
+		local m = UserInputService:GetMouseLocation()
+		return m - Vector2.new(0, GuiService:GetGuiInset().Y)
+	end
+	top.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true; startMouse = mouseNoInset(); startPos = root.Position
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+	end)
+	UserInputService.InputChanged:Connect(function(i)
+		if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+			local d = mouseNoInset() - startMouse
+			root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+end
+
+-- Root-Frame
+local Root = Instance.new("Frame")
+Root.Size = UDim2.new(0,600,0,400)
+Root.AnchorPoint = Vector2.new(0,1); Root.Position = UDim2.new(0,12,1,-12)
+Root.BackgroundColor3 = COLORS.bg; Root.Parent = SG; roundStroke(Root,10)
+
+local Top = Instance.new("Frame", Root)
+Top.Size = UDim2.new(1,0,0,36); Top.BackgroundColor3 = COLORS.surface
+roundStroke(Top,10); dragifyTop(Top, Root)
+
+local Title = Instance.new("TextLabel", Top)
+Title.BackgroundTransparency = 1; Title.AnchorPoint = Vector2.new(0.5,0.5)
+Title.Position = UDim2.new(0.5,0,0.5,0); Title.Size = UDim2.new(0,200,1,0)
+Title.Text = "Admin Panel"; Title.Font = Enum.Font.GothamBold
+Title.TextSize = 15; Title.TextColor3 = COLORS.text
+
+local Close = Instance.new("TextButton", Top)
+Close.Size = UDim2.new(0,26,0,26); Close.Position = UDim2.new(1,-34,0.5,-13)
+Close.Text = "X"; Close.Font = Enum.Font.GothamBold; Close.TextSize = 14
+Close.BackgroundColor3 = COLORS.btn; roundStroke(Close,6); applyBtn(Close)
+Close.MouseButton1Click:Connect(function() Root.Visible = false end)
+
+UserInputService.InputBegan:Connect(function(i,g)
+	if g then return end
+	if i.KeyCode == Enum.KeyCode.P then Root.Visible = not Root.Visible end
+end)
+
+local Body = Instance.new("Frame", Root)
+Body.Size = UDim2.new(1,-14,1,-50)
+Body.Position = UDim2.new(0,7,0,43)
+Body.BackgroundTransparency = 1
+
+-- Linke Spielerliste
+local LeftScroll = Instance.new("ScrollingFrame", Body)
+LeftScroll.Size = UDim2.new(0.35,0,1,0)
+LeftScroll.BackgroundColor3 = COLORS.surface2
+LeftScroll.ScrollBarThickness = 4
+LeftScroll.BorderSizePixel = 0
+roundStroke(LeftScroll,8)
+
+local List = Instance.new("UIListLayout", LeftScroll)
+List.SortOrder = Enum.SortOrder.LayoutOrder
+List.Padding = UDim.new(0,2)
+
+-- Rechte Command-Seite
+local RightPane = Instance.new("Frame", Body)
+RightPane.Size = UDim2.new(0.63,0,1,0)
+RightPane.Position = UDim2.new(0.37,0,0,0)
+RightPane.BackgroundColor3 = COLORS.surface2
+roundStroke(RightPane,8)
+
+local CmdCont = Instance.new("Frame", RightPane)
+CmdCont.Size = UDim2.new(1,-10,1,-100)
+CmdCont.Position = UDim2.new(0,5,0,5)
+CmdCont.BackgroundTransparency = 1
+
+local Grid = Instance.new("UIGridLayout", CmdCont)
+Grid.SortOrder = Enum.SortOrder.LayoutOrder
+Grid.CellPadding = UDim2.fromOffset(6,6)
+Grid.CellSize = UDim2.fromOffset(145, 42) -- große Buttons
+
+local BottomBar = Instance.new("Frame", RightPane)
+BottomBar.Size = UDim2.new(1,-10,0,90)
+BottomBar.Position = UDim2.new(0,5,1,-90)
+BottomBar.BackgroundTransparency = 1
+
+local RadiusLabel = Instance.new("TextLabel", BottomBar)
+RadiusLabel.Size = UDim2.new(1,0,0,26)
+RadiusLabel.Text = "Radius Inactive (T) ✗"
+RadiusLabel.Font = Enum.Font.GothamBold
+RadiusLabel.TextSize = 13
+RadiusLabel.TextColor3 = COLORS.text
+RadiusLabel.BackgroundColor3 = COLORS.surface
+roundStroke(RadiusLabel,6)
+
+local row0 = Instance.new("Frame", BottomBar)
+row0.Size = UDim2.new(1,0,0,28)
+row0.Position = UDim2.new(0,0,0,30)
+row0.BackgroundTransparency = 1
+
+local RunAllBtn = Instance.new("TextButton", row0)
+RunAllBtn.Size = UDim2.new(0,85,0,28)
+RunAllBtn.Text = "Run All"
+RunAllBtn.Font = Enum.Font.GothamBold
+RunAllBtn.TextSize = 12
+RunAllBtn.BackgroundColor3 = COLORS.btn
+roundStroke(RunAllBtn,6)
+applyBtn(RunAllBtn)
+
+local CycleBtn = Instance.new("TextButton", row0)
+CycleBtn.Size = UDim2.new(0,150,0,28)
+CycleBtn.Position = UDim2.new(0,92,0,0)
+CycleBtn.Text = "Cycle (R) ✗"
+CycleBtn.Font = Enum.Font.GothamBold
+CycleBtn.TextSize = 12
+CycleBtn.BackgroundColor3 = COLORS.btn
+roundStroke(CycleBtn,6)
+applyBtn(CycleBtn)
+
+local row1 = Instance.new("Frame", BottomBar)
+row1.Size = UDim2.new(1,0,0,28)
+row1.Position = UDim2.new(0,0,0,62)
+row1.BackgroundTransparency = 1
+
+local swipeFrame = Instance.new("Frame", row1)
+swipeFrame.Size = UDim2.new(1,0,0,26)
+swipeFrame.BackgroundColor3 = COLORS.btn
+roundStroke(swipeFrame,6)
+
+local swipeLabel = Instance.new("TextLabel", swipeFrame)
+swipeLabel.BackgroundTransparency = 1
+swipeLabel.Size = UDim2.new(0,60,1,0)
+swipeLabel.Position = UDim2.new(0,6,0,0)
+swipeLabel.Text = "Rad: 25"
+swipeLabel.Font = Enum.Font.Gotham
+swipeLabel.TextSize = 11
+swipeLabel.TextColor3 = COLORS.text
+swipeLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local swipeBar = Instance.new("Frame", swipeFrame)
+swipeBar.Size = UDim2.new(1,-75,0,12)
+swipeBar.Position = UDim2.new(0,65,0.5,-6)
+swipeBar.BackgroundColor3 = COLORS.surface
+roundStroke(swipeBar,4)
+
+local swipeKnob = Instance.new("Frame", swipeBar)
+swipeKnob.Size = UDim2.new(0,12,1,0)
+swipeKnob.Position = UDim2.new(0.079,-6,0,0)
+swipeKnob.BackgroundColor3 = COLORS.accent
+roundStroke(swipeKnob,4)
+
+----------------------------------------------------------------------
+-- 4) Logik: Radius, Target, Playerliste, Brainrot-Tags
+----------------------------------------------------------------------
+
+local selectedPlayer, playerItems = nil, {}
+local currentRadius, radiusPart, autoSpamEnabled = 25, nil, false -- Radius am Start: INACTIVE
+
+local function updateRadiusPart()
+	if radiusPart and radiusPart.Parent then
+		radiusPart.Size = Vector3.new(0.5, currentRadius*2, currentRadius*2)
+	end
+end
+
+local function createRadiusPart()
+	if radiusPart then radiusPart:Destroy() end
+	radiusPart = Instance.new("Part")
+	radiusPart.Name = "RadiusPart"
+	radiusPart.Shape = Enum.PartType.Cylinder
+	radiusPart.Size = Vector3.new(0.5, currentRadius*2, currentRadius*2)
+	radiusPart.Color = Color3.fromRGB(0,160,255)
+	radiusPart.Material = Enum.Material.Neon
+	radiusPart.CanCollide = false
+	radiusPart.Anchored = true
+	radiusPart.Transparency = 0.4
+	radiusPart.Parent = workspace
+end
+
+RunService.RenderStepped:Connect(function()
+	if radiusPart and radiusPart.Parent and LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") then
+		local hrp = LP.Character.HumanoidRootPart
+		radiusPart.CFrame = CFrame.new(hrp.Position - Vector3.new(0, hrp.Size.Y/2 + 2, 0)) * CFrame.Angles(0,0,math.rad(90))
+	end
+end)
+
+local function updateRadiusStatus()
+	if autoSpamEnabled then
+		RadiusLabel.Text = "Radius Active (T) ✓"
+		RadiusLabel.BackgroundColor3 = COLORS.accent
+		if not radiusPart or not radiusPart.Parent then createRadiusPart() end
+	else
+		RadiusLabel.Text = "Radius Inactive (T) ✗"
+		RadiusLabel.BackgroundColor3 = COLORS.surface
+		if radiusPart then radiusPart:Destroy(); radiusPart = nil end
+	end
+end
+updateRadiusStatus()
+
+UserInputService.InputBegan:Connect(function(i,g)
+	if g or UserInputService:GetFocusedTextBox() then return end
+	if i.KeyCode == Enum.KeyCode.T then
+		autoSpamEnabled = not autoSpamEnabled
+		updateRadiusStatus()
+	end
+end)
+
+local draggingSwipe = false
+local function updateSwipe(posX)
+	local barSize = swipeBar.AbsoluteSize.X
+	local relX = math.clamp((posX - swipeBar.AbsolutePosition.X) / barSize, 0, 1)
+	swipeKnob.Position = UDim2.new(relX, -6, 0, 0)
+	currentRadius = math.floor(10 + relX * 190)
+	swipeLabel.Text = "Rad: " .. currentRadius
+	updateRadiusPart()
+end
+swipeBar.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then draggingSwipe=true; updateSwipe(i.Position.X) end end)
+swipeKnob.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then draggingSwipe=true end end)
+UserInputService.InputChanged:Connect(function(i) if draggingSwipe and i.UserInputType==Enum.UserInputType.MouseMovement then updateSwipe(UserInputService:GetMouseLocation().X) end end)
+UserInputService.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then draggingSwipe=false end end)
+
+local function getNearestTarget()
+	local myChar = LP.Character
+	if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return nil end
+	local myPos = myChar.HumanoidRootPart.Position
+	local nearest, nearestDist = nil, math.huge
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LP and not isExcludedPlayer(pl) and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
+			local dist = (pl.Character.HumanoidRootPart.Position - myPos).Magnitude
+			if dist <= currentRadius and dist < nearestDist then
+				nearestDist, nearest = dist, pl
+			end
+		end
+	end
+	return nearest
+end
+
+local function setSelected(plr)
+	selectedPlayer = plr
+	for _,o in ipairs(LeftScroll:GetChildren()) do
+		if o:IsA("Frame") then o.BackgroundColor3 = COLORS.surface end
+	end
+	if plr and playerItems[plr] then
+		playerItems[plr].frame.BackgroundColor3 = COLORS.select
+	end
+end
+
+local function buildPlayers()
+	for _,c in ipairs(LeftScroll:GetChildren()) do
+		if c:IsA("Frame") then c:Destroy() end
+	end
+	playerItems = {}
+
+	-- einmal initial berechnen
+	recomputeBrainrot()
+
+	for _,pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LP and not isExcludedPlayer(pl) then
+			local row = Instance.new("Frame", LeftScroll)
+			row.Size = UDim2.new(1,-6,0,UI_ROW_H)
+			row.BackgroundColor3 = COLORS.surface
+			row.ClipsDescendants = true
+			roundStroke(row,6)
+
+			local img = Instance.new("ImageLabel", row)
+			img.BackgroundTransparency = 1
+			img.Size = UDim2.fromOffset(UI_AVATAR_SZ,UI_AVATAR_SZ)
+			img.Position = UDim2.new(0,UI_PAD,0.5,-UI_AVATAR_SZ/2)
+			img.Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=100&h=100"):format(pl.UserId)
+
+			local nameFrame = Instance.new("Frame", row)
+			nameFrame.BackgroundTransparency = 1
+			nameFrame.Position = UDim2.new(0, UI_PAD + UI_AVATAR_SZ + UI_PAD, 0, 0)
+			nameFrame.Size = UDim2.new(1, -(UI_PAD + UI_AVATAR_SZ + UI_PAD + 4), 1, 0)
+
+			local name = Instance.new("TextLabel", nameFrame)
+			name.BackgroundTransparency = 1
+			name.Size = UDim2.new(1, 0, 0.5, 0)
+			name.Position = UDim2.new(0, 0, 0, 4)
+			name.TextXAlignment = Enum.TextXAlignment.Left
+			name.Font = Enum.Font.GothamBold
+			name.TextSize = 14
+			name.TextColor3 = COLORS.text
+			name.TextTruncate = Enum.TextTruncate.AtEnd
+			name.Text = pl.DisplayName
+
+			local brainrotTag = Instance.new("TextLabel", nameFrame)
+			brainrotTag.BackgroundTransparency = 1
+			brainrotTag.Size = UDim2.new(1, 0, 0.4, 0)
+			brainrotTag.Position = UDim2.new(0, 0, 0.5, 0)
+			brainrotTag.TextXAlignment = Enum.TextXAlignment.Left
+			brainrotTag.Font = Enum.Font.Gotham
+			brainrotTag.TextSize = 11
+			brainrotTag.Text = ""
+			brainrotTag.TextColor3 = COLORS.textDim
+
+			row.InputBegan:Connect(function(i)
+				if i.UserInputType == Enum.UserInputType.MouseButton1 then
+					setSelected(pl)
+				end
+			end)
+
+			playerItems[pl] = {
+				frame = row,
+				name = name,
+				brainrotTag = brainrotTag
+			}
+			if selectedPlayer == pl then row.BackgroundColor3 = COLORS.select end
+		end
+	end
+	LeftScroll.CanvasSize = UDim2.new(0,0,0, List.AbsoluteContentSize.Y + 4)
+end
+
+local function updateBrainrotTags()
+	recomputeBrainrot()
+	for pl, data in pairs(playerItems) do
+		if data.brainrotTag and pl.Parent == Players then
+			local val = playerBrainrotValues[pl]
+			if pl == bestBrainrotPlayer and val then
+				data.brainrotTag.Text = "🏆 Has BEST brainrot! (" .. shortFormat(val) .. "/s)"
+				data.brainrotTag.TextColor3 = COLORS.gold
+			elseif val then
+				data.brainrotTag.Text = shortFormat(val) .. "/s"
+				data.brainrotTag.TextColor3 = COLORS.textDim
+			else
+				data.brainrotTag.Text = ""
+				data.brainrotTag.TextColor3 = COLORS.textDim
+			end
+		end
+	end
+end
+
+----------------------------------------------------------------------
+-- 5) Commands, Cooldowns, Keybinds
+----------------------------------------------------------------------
+
+local cooldowns, cmdButtons = {}, {}
+local EXCLUDED_CMDS = {view=true, esp=true, control=true}
+
+local function isOnCooldown(key)
+	return cooldowns[key] and cooldowns[key] > 0
+end
+
+local function startCooldown(key, sec)
+	if not sec or sec <= 0 then return end
+	cooldowns[key] = sec
+	local e = cmdButtons[key]
+	if e then
+		e.btn:SetAttribute("Disabled", true)
+		e.btn.BackgroundColor3 = COLORS.btnDisabled
+		if not e.overlay then
+			local ov = Instance.new("Frame", e.btn)
+			ov.Size = UDim2.fromScale(1,1)
+			ov.BackgroundColor3 = Color3.new(0,0,0)
+			ov.BackgroundTransparency = 0.35
+			roundStroke(ov,6)
+			local tl = Instance.new("TextLabel", ov)
+			tl.BackgroundTransparency = 1
+			tl.Size = UDim2.fromScale(1,1)
+			tl.Font = Enum.Font.GothamBold
+			tl.TextColor3 = COLORS.text
+			tl.TextSize = 12
+			e.overlay, e.timer = ov, tl
+		end
+		e.overlay.Visible = true
+		e.timer.Text = tostring(math.ceil(sec)).."s"
+	end
+	task.spawn(function()
+		while cooldowns[key] and cooldowns[key] > 0 do
+			task.wait(1)
+			cooldowns[key] = (cooldowns[key] or 1) - 1
+			local x = cmdButtons[key]
+			if x and x.timer then
+				if cooldowns[key] > 0 then
+					x.timer.Text = tostring(math.ceil(cooldowns[key])).."s"
+				else
+					x.overlay.Visible = false
+					x.btn:SetAttribute("Disabled", false)
+					x.btn.BackgroundColor3 = COLORS.btn
+				end
+			end
+		end
+	end)
+end
+
+local function buildCommands()
+	for _,c in ipairs(CmdCont:GetChildren()) do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	cmdButtons = {}
+
+	if not AdminCommands or next(AdminCommands) == nil then
+		AdminCommands = findAdminCommands()
+	end
+
+	local list = {}
+	for k,d in pairs(AdminCommands) do
+		table.insert(list, {k=k, d=d})
+	end
+	table.sort(list, function(a,b)
+		local an = (a.d and a.d.name) or a.k
+		local bn = (b.d and b.d.name) or b.k
+		return tostring(an):lower() < tostring(bn):lower()
+	end)
+
+	if #list == 0 then
+		local l = Instance.new("TextLabel", CmdCont)
+		l.Size = UDim2.fromScale(1,1)
+		l.BackgroundTransparency = 1
+		l.TextColor3 = COLORS.textDim
+		l.Text = "No commands found."
+		return
+	end
+
+	for _,it in ipairs(list) do
+		local k,d = it.k, it.d or {}
+		local b = Instance.new("TextButton", CmdCont)
+		b.Text = ";"..(d.name or k)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = COLORS.text
+		b.BackgroundColor3 = COLORS.btn
+		applyBtn(b)
+		roundStroke(b,6)
+		cmdButtons[k] = {btn = b}
+
+		b.MouseButton1Click:Connect(function()
+			if b:GetAttribute("Disabled") then return end
+			local nearest = getNearestTarget()
+			local target = nearest or selectedPlayer
+			if not target or not ExecuteRemote then return end
+
+			pcall(function() ExecuteRemote:FireServer(target, k) end)
+
+			if not EXCLUDED_CMDS[tostring(k):lower()] then
+				local cd = getRealCooldown(k)
+				startCooldown(k, cd)
+			end
+		end)
+	end
+end
+
+local function gatherKeysAll()
+	local keys = {}
+	for k,_ in pairs(AdminCommands) do
+		if not EXCLUDED_CMDS[tostring(k):lower()] then
+			table.insert(keys, k)
+		end
+	end
+	return keys
+end
+
+RunAllBtn.MouseButton1Click:Connect(function()
+	local target = getNearestTarget() or selectedPlayer
+	if not target or not ExecuteRemote then return end
+	for _,k in ipairs(gatherKeysAll()) do
+		if not isOnCooldown(k) then
+			pcall(function() ExecuteRemote:FireServer(target, k) end)
+			startCooldown(k, getRealCooldown(k))
+			task.wait(0.05)
+		end
+	end
+end)
+
+local function syncCycleBtn()
+	CycleBtn.Text = ("Cycle (R) %s"):format(G.AdminPanel_CycleEnabled and "✓" or "✗")
+	CycleBtn.BackgroundColor3 = G.AdminPanel_CycleEnabled and COLORS.btnHover or COLORS.btn
+end
+syncCycleBtn()
+CycleBtn.MouseButton1Click:Connect(function()
+	G.AdminPanel_CycleEnabled = not G.AdminPanel_CycleEnabled
+	syncCycleBtn()
+end)
+
+UserInputService.InputBegan:Connect(function(i,g)
+	if g or UserInputService:GetFocusedTextBox() then return end
+	if i.KeyCode == Enum.KeyCode.R then
+		local target = getNearestTarget() or selectedPlayer
+		if target and ExecuteRemote then
+			if G.AdminPanel_CycleEnabled then
+				-- einfache Cycle-Variante: nimm ein paar harte Commands in der Reihenfolge
+				local seq = {"jail","ragdoll","rocket","inverse","morph","jumpscare","balloon","tiny","nightvision"}
+				local step = seq[G.AdminPanel_CycleIndex] or seq[1]
+				G.AdminPanel_CycleIndex = (G.AdminPanel_CycleIndex % #seq) + 1
+				if type(step) == "table" then
+					for _,alias in ipairs(step) do
+						if AdminCommands[alias] and not isOnCooldown(alias) then
+							pcall(function() ExecuteRemote:FireServer(target, alias) end)
+							startCooldown(alias, getRealCooldown(alias))
+							task.wait(0.05)
+						end
+					end
+				else
+					if AdminCommands[step] and not isOnCooldown(step) then
+						pcall(function() ExecuteRemote:FireServer(target, step) end)
+						startCooldown(step, getRealCooldown(step))
+					end
+				end
+			else
+				for _,k in ipairs(gatherKeysAll()) do
+					if not isOnCooldown(k) then
+						pcall(function() ExecuteRemote:FireServer(target, k) end)
+						startCooldown(k, getRealCooldown(k))
+						task.wait(0.05)
+					end
+				end
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------------
+-- 6) Loops & Events
+----------------------------------------------------------------------
+
+task.spawn(function()
+	task.wait(0.5)
+	buildCommands()
+	buildPlayers()
+
+	while SG and SG.Parent do
+		if autoSpamEnabled then
+			local nearest = getNearestTarget()
+			if nearest then
+				setSelected(nearest)
+				for _, k in ipairs(gatherKeysAll()) do
+					if not isOnCooldown(k) then
+						pcall(function() ExecuteRemote:FireServer(nearest, k) end)
+						startCooldown(k, getRealCooldown(k))
+						task.wait(0.1)
+					end
+				end
+			end
+		end
+		updateBrainrotTags()
+		task.wait(0.3)
+	end
+end)
+
+List:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	LeftScroll.CanvasSize = UDim2.new(0,0,0, List.AbsoluteContentSize.Y + 4)
+end)
+
+Players.PlayerAdded:Connect(buildPlayers)
+Players.PlayerRemoving:Connect(function(pl)
+	playerBrainrotValues[pl] = nil
+	buildPlayers()
+end)
